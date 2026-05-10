@@ -13,42 +13,33 @@ def user_logged_in_middleware(get_response):
             # Assuming user is a model with the desired data field, retrieve the data
             # For example, if your User model has a field named 'custom_field', you can access it like:
             if user.is_authenticated:
-                desig = list(HoldsDesignation.objects.select_related('user','working','designation').all().filter(working = request.user).values_list('designation'))
-                print(desig)
-                b = [i for sub in desig for i in sub]
-                design = HoldsDesignation.objects.select_related('user','designation').filter(working=request.user)
+                design = HoldsDesignation.objects.select_related('user', 'designation').filter(working=user)
+                extra_info = ExtraInfo.objects.filter(user=user).only('user_type').first()
 
-                designation=[]
-                if str(user.extrainfo.user_type) == "student":
-                    designation.append(str(user.extrainfo.user_type))
+                designation = []
+                access_rights = {}
 
+                if extra_info and str(extra_info.user_type) == "student":
+                    designation.append(str(extra_info.user_type))
 
                 for i in design:
-                    if str(i.designation) != str(user.extrainfo.user_type):
-                        print('-------')
-                        print(i.designation)
-                        print(user.extrainfo.user_type)
-                        print('')
+                    if not extra_info or str(i.designation) != str(extra_info.user_type):
                         designation.append(str(i.designation))
 
-                for i in designation:
-                    print(i)
+                request.session['allDesignations'] = designation
 
-                request.session['currentDesignationSelected'] = designation[0]
-                request.session['allDesignations'] = designation 
-                first_designation = designation[0]
-                module_access = ModuleAccess.objects.filter(designation=first_designation).first()
-                
-                if module_access:
-                    access_rights = {}
-    
-                    field_names = [field.name for field in ModuleAccess._meta.get_fields() if field.name not in ['id', 'designation']]
-    
-                    for field_name in field_names:
-                        access_rights[field_name] = getattr(module_access, field_name)
-    
-                request.session['moduleAccessRights'] = access_rights           
-                print("logged iN")
+                if designation:
+                    request.session['currentDesignationSelected'] = designation[0]
+                    first_designation = designation[0]
+                    module_access = ModuleAccess.objects.filter(designation=first_designation).first()
+
+                    if module_access:
+                        field_names = [field.name for field in ModuleAccess._meta.get_fields() if field.name not in ['id', 'designation']]
+
+                        for field_name in field_names:
+                            access_rights[field_name] = getattr(module_access, field_name)
+
+                request.session['moduleAccessRights'] = access_rights
                 
             # Set the flag in the session to indicate that the function has bee+n executed
             request.session['function_executed'] = True

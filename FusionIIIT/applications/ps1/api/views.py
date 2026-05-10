@@ -1,4 +1,5 @@
 import json
+import logging
 from django.contrib import messages
 from rest_framework.permissions import IsAuthenticated #type:ignore
 from rest_framework.response import Response #type:ignore
@@ -16,6 +17,7 @@ from notification.views import purchase_notif,iwd_notif
 from applications.filetracking.sdk.methods import *
 from datetime import datetime
 from django.http import HttpResponseForbidden,JsonResponse
+from django.db import transaction
 from django.db.models import Q,Count
 from django.shortcuts import get_object_or_404
 from django.http import HttpResponse
@@ -33,6 +35,28 @@ dept_admin_to_dept = {
 }
 
 dept_admin_design = ["deptadmin_cse", "deptadmin_ece", "deptadmin_me","deptadmin_sm", "deptadmin_design", "deptadmin_liberalarts","deptadmin_ns" ]
+
+logger = logging.getLogger(__name__)
+
+
+def _normalize_items_payload(raw_items):
+    if isinstance(raw_items, str):
+        try:
+            parsed = json.loads(raw_items)
+        except Exception:
+            return []
+        return parsed if isinstance(parsed, list) else []
+    if isinstance(raw_items, list):
+        return raw_items
+    return []
+
+
+def _get_user_designation_names(user):
+    return list(
+        HoldsDesignation.objects.filter(user=user)
+        .select_related('designation')
+        .values_list('designation__name', flat=True)
+    )
 
 
 @api_view(['GET'])
@@ -88,104 +112,103 @@ def getOneFiledIndent(request):
 @permission_classes([IsAuthenticated])
 def delete_indent(request):
     try:
-        file_id = request.data.get('file_id')  
-        indent = IndentFile.objects.get(file_info_id=file_id)
-        indent.delete()
+        file_id = request.data.get('file_id')
+        if not file_id:
+            return Response({"error": "file_id is required."}, status=status.HTTP_400_BAD_REQUEST)
+
+        indent = IndentFile.objects.select_related('file_info__uploader').get(file_info_id=file_id)
+
+        if indent.file_info.uploader != request.user.extrainfo:
+            return Response({"error": "You can delete only your own drafts."}, status=status.HTTP_403_FORBIDDEN)
+
+        if Tracking.objects.filter(file_id=file_id).exists():
+            return Response({"error": "Submitted/filed indents cannot be deleted."}, status=status.HTTP_409_CONFLICT)
+
+        with transaction.atomic():
+            indent.delete()
+
         return Response({"message": "Indent deleted successfully."}, status=status.HTTP_200_OK)
     except IndentFile.DoesNotExist:
         return Response({"error": "Indent not found."}, status=status.HTTP_404_NOT_FOUND)
+    except Exception as e:
+        logger.exception("delete_indent failed for user=%s file_id=%s", request.user.username, request.data.get('file_id'))
+        return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
 
 
 @api_view(['POST'])
 @permission_classes([IsAuthenticated])
 def createDraft(request):
     try:
-        if request.method == 'POST':
-            uploader = request.user.extrainfo
-            subject = request.data.get('title')
-            description = request.data.get('description')
-            # design = request.data.get('designation')
-            uname = "atul"
-            # username = request.data.get('uploaderUsername')
-            user = User.objects.get(username=uname)
-            user_id = user.id
-            print(user_id)
-            # Ensure the design exists or raise a 404 error
-            holds_designation = get_object_or_404(HoldsDesignation, user_id=user_id)
-            print(holds_designation)
-            idd = 1
-            designation = get_object_or_404(Designation, id=holds_designation.designation_id)
-            print(designation)
+        subject = request.data.get('title')
+        description = request.data.get('description')
+        designation_name = request.data.get('role')
+        items = _normalize_items_payload(request.data.get('items', []))
 
-            upload_file = request.FILES.get('file')
-            item_name = request.data.get('item_name')
-            quantity = request.data.get('quantity')
-            present_stock = request.data.get('present_stock')
-            estimated_cost = request.data.get('estimated_cost')
-            purpose = request.data.get('purpose')
-            specification = request.data.get('specification')
-            item_type = request.data.get('item_type')
-            # nature = request.data.get('nature')
-            # equipment = request.data.get('indigenous')
-            # replaced = request.data.get('replaced')
-            budgetary_head = request.data.get('budgetary_head')
-            expected_delivery = request.data.get('expected_delivery')
-            sources_of_supply = request.data.get('sources_of_supply')
-            head_approval=False
-            director_approval=False
-            financial_approval=False
-            purchased =False
-            # Create File object
+        if not subject or not designation_name:
+            return Response({'error': 'title and role are required.'}, status=status.HTTP_400_BAD_REQUEST)
+        if not items:
+            return Response({'error': 'At least one item is required in items[]'}, status=status.HTTP_400_BAD_REQUEST)
 
-            uploader = request.user.username
-            # designation = 1;
-            print("uploader : ",uploader)
-            file_id=create_draft(
-                uploader=uploader,
+        if designation_name not in _get_user_designation_names(request.user):
+            return Response({'error': 'Invalid role for current user.'}, status=status.HTTP_403_FORBIDDEN)
+
+        designation = get_object_or_404(Designation, name=designation_name)
+        upload_file = request.FILES.get('file')
+
+        with transaction.atomic():
+            file_id = create_draft(
+                uploader=request.user.username,
                 uploader_designation=designation,
                 src_module="ps1",
                 src_object_id="",
                 file_extra_JSON={"value": 2},
-                attached_file=upload_file
+                attached_file=upload_file,
             )
-            # Create IndentFile object
+
             indent_file = IndentFile.objects.create(
                 file_info=get_object_or_404(File, pk=file_id),
-                item_name=item_name,
-                quantity=quantity,
-                present_stock=present_stock,
-                estimated_cost=estimated_cost,
-                purpose=purpose,
-                specification=specification,
-                item_type=item_type,
-                # nature=nature,
-                # equipment=equipment,
-                # replaced=replaced,
-                budgetary_head=budgetary_head,
-                expected_delivery=expected_delivery,
-                sources_of_supply=sources_of_supply,
-                head_approval=head_approval,
-                director_approval=director_approval,
-                financial_approval=financial_approval,
-                purchased=purchased,
+                indent_name=subject,
+                description=description or "",
+                head_approval=False,
+                director_approval=False,
+                financial_approval=False,
+                purchased=False,
             )
 
-            # Serialize response data
-            # file_serializer = FileSerializer(file)
-            indent_file_serializer = IndentFileSerializer(indent_file)
+            for item in items:
+                if not item.get('item_name'):
+                    return Response({'error': 'item_name is required for every item.'}, status=status.HTTP_400_BAD_REQUEST)
+                IndentItem.objects.create(
+                    indent_file=indent_file,
+                    item_name=item.get('item_name', ''),
+                    quantity=item.get('quantity', 1),
+                    present_stock=item.get('present_stock', 0),
+                    estimated_cost=item.get('estimated_cost', 0),
+                    purpose=item.get('purpose', ''),
+                    specification=item.get('specification', ''),
+                    item_type=item.get('item_type', ''),
+                    item_subtype=item.get('item_subtype', 'computers'),
+                    nature=item.get('nature', False),
+                    indigenous=item.get('indigenous', False),
+                    replaced=item.get('replaced', False),
+                    budgetary_head=item.get('budgetary_head', ''),
+                    expected_delivery=item.get('expected_delivery', None),
+                    sources_of_supply=item.get('sources_of_supply', ''),
+                )
 
-            # Return response
-            return Response({
-                # 'file': file_serializer.data,
+        indent_file_serializer = IndentFileSerializer(indent_file)
+        return Response(
+            {
                 'indent_file': indent_file_serializer.data,
-                'message': 'Indent Filed Successfully!',
-            }, status=status.HTTP_201_CREATED)
+                'message': 'Draft indent saved successfully!',
+            },
+            status=status.HTTP_201_CREATED,
+        )
 
     
     except Exception as e:
-        return Response({
-            'error': str(e)
-        }, status=status.HTTP_400_BAD_REQUEST)
+        logger.exception("createDraft failed for user=%s", request.user.username)
+        return Response({'error': str(e)}, status=status.HTTP_400_BAD_REQUEST)
     
 
 
@@ -326,9 +349,16 @@ def draftView(request, username):
         abcd = HoldsDesignation.objects.get(pk=id)
         s = str(abcd).split(" - ")
         serializer = FileSerializer(draft_files, many=True)
+
+        files_with_delete_state = []
+        for row in serializer.data:
+            file_id = row.get('id')
+            row['can_delete'] = not Tracking.objects.filter(file_id=file_id).exists()
+            files_with_delete_state.append(row)
+
         return Response({
             "department": department,
-            "files": serializer.data
+            "files": files_with_delete_state
         })
     else:
         return Response({"message": "Method not allowed"}, status=status.HTTP_405_METHOD_NOT_ALLOWED)
@@ -478,13 +508,23 @@ def ForwardIndentFile(request, id):
 @api_view(['GET'])
 @permission_classes([IsAuthenticated])
 def archieve_file(request,id):
-    file_id=request.GET.get('file_id')
-    print(file_id)
+    file_id = request.GET.get('file_id') or id
+    if not file_id:
+        return Response({"error": "file_id is required."}, status=status.HTTP_400_BAD_REQUEST)
+
+    try:
+        indent = IndentFile.objects.get(file_info_id=file_id)
+    except IndentFile.DoesNotExist:
+        return Response({"error": "Indent not found."}, status=status.HTTP_404_NOT_FOUND)
+
+    if not indent.purchased:
+        return Response({"error": "Only purchased/completed indents can be archived."}, status=status.HTTP_409_CONFLICT)
+
     res = archive_file(file_id)
     if res:
-        return Response({"message": "File has been archived successfully"})
-    else:
-        return Response({"message": "Unsuccessful in archiving file"})
+        return Response({"message": "File has been archived successfully"}, status=status.HTTP_200_OK)
+
+    return Response({"error": "Unsuccessful in archiving file"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 
 @api_view(['GET', 'POST'])
@@ -673,18 +713,20 @@ def stockTransfer(request,id):
     if str(designation) not in dept_admin_design + ["ps_admin"]:
             return Response({"message": "Not authorized"}, status=status.HTTP_403_FORBIDDEN)
     
-    id=request.POST.get('id')
-    temp=File.objects.get(id=id)
-    temp1=IndentFile.objects.get(file_info=temp)
+    file_id = request.data.get('id') or request.POST.get('id')
+    if not file_id:
+        return Response({"message": "id is required"}, status=status.HTTP_400_BAD_REQUEST)
 
-    item_type_required =temp1.item_type
+    try:
+        indent = IndentFile.objects.get(file_info_id=file_id)
+    except IndentFile.DoesNotExist:
+        return Response({"message": "Indent not found"}, status=status.HTTP_404_NOT_FOUND)
 
-    available_items=StockItem.objects.filter(
-        StockEntryId__item_id__item_type=item_type_required,
-        inUse=False  
-    )
+    available_items = StockItem.objects.filter(
+        StockEntryId__item_id__item_type__in=indent.items.values_list('item_type', flat=True),
+        inUse=False,
+    ).select_related('department', 'StockEntryId__item_id')
 
-    print(available_items)
     serializer = StockItemSerializer(available_items, many=True)
     return Response(serializer.data)
 
@@ -698,56 +740,71 @@ def performTransfer(request,id):
     if str(designation) not in dept_admin_design + ["ps_admin"]:
         return Response({"message": "Not authorized"}, status=status.HTTP_403_FORBIDDEN)
     
-    selected_stock_items = request.data.getlist('selected_stock_items[]')
-    indentId = request.data.get('indentId')
+    selected_stock_items = request.data.get('selected_stock_items') or request.data.getlist('selected_stock_items[]')
+    indent_id = request.data.get('indentId')
     dest_location = request.data.get('dest_location')
 
-    list = selected_stock_items[0];
-    stock_items_list = ast.literal_eval(list)
-    
-    myIndent = IndentFile.objects.get(file_info=indentId)
+    if not indent_id or not dest_location:
+        return Response({"message": "indentId and dest_location are required"}, status=status.HTTP_400_BAD_REQUEST)
 
-    moreStocksRequired = myIndent.quantity - len(stock_items_list)  
-    # print('dest_destination : ', myIndent.file_info.uploader.department)
-    
-    stock_transfers = []
-    for item in stock_items_list:
-        stock_item  = StockItem.objects.get(id=item)
-        # print('src dest : ', stock_item.department)
-
-        store_cur_dept = stock_item.department;
-        store_cur_location = stock_item.location;
-        
-        # changing the attributes for this stock item as being transferred.
-        stock_item.department=myIndent.file_info.uploader.department;
-        stock_item.location=dest_location;
-        stock_item.inUse= True
-        stock_item.isTransferred= True
-        # if a stock_item is been transferred then obviously it will be put into use.
-        stock_item.save();
-
-
-        stock_transfer = StockTransfer.objects.create(
-            indent_file=myIndent,
-            src_dept=store_cur_dept,
-            dest_dept=myIndent.file_info.uploader.department,
-            stockItem=stock_item,
-            src_location=store_cur_location,
-            dest_location=dest_location
-        )
-
-        stock_transfers.append(stock_transfer)
-
-
-    if(moreStocksRequired==0):
-        myIndent.purchased=True
+    if isinstance(selected_stock_items, str):
+        try:
+            stock_items_list = ast.literal_eval(selected_stock_items)
+        except Exception:
+            stock_items_list = []
+    elif isinstance(selected_stock_items, list) and len(selected_stock_items) == 1 and isinstance(selected_stock_items[0], str):
+        try:
+            stock_items_list = ast.literal_eval(selected_stock_items[0])
+        except Exception:
+            stock_items_list = selected_stock_items
     else:
-        myIndent.quantity=moreStocksRequired;
-        
-    myIndent.save();
+        stock_items_list = selected_stock_items
 
-    
-    serializer = StockTransferSerializer(stock_transfers,many=True)
+    if not stock_items_list:
+        return Response({"message": "No stock items selected for transfer"}, status=status.HTTP_400_BAD_REQUEST)
+
+    try:
+        my_indent = IndentFile.objects.select_related('file_info__uploader__department').get(file_info_id=indent_id)
+    except IndentFile.DoesNotExist:
+        return Response({"message": "Indent not found"}, status=status.HTTP_404_NOT_FOUND)
+
+    if my_indent.purchased:
+        return Response({"message": "Indent already fulfilled"}, status=status.HTTP_409_CONFLICT)
+
+    if len(stock_items_list) > my_indent.items.aggregate(total=Count('id')).get('total', 0):
+        return Response({"message": "Transferred quantity exceeds indent item count"}, status=status.HTTP_400_BAD_REQUEST)
+
+    stock_transfers = []
+    with transaction.atomic():
+        for item_id in stock_items_list:
+            stock_item = StockItem.objects.select_related('department').get(id=item_id)
+            if stock_item.inUse:
+                return Response({"message": f"Stock item {item_id} is already in use"}, status=status.HTTP_409_CONFLICT)
+
+            src_dept = stock_item.department
+            src_location = stock_item.location
+
+            stock_item.department = my_indent.file_info.uploader.department
+            stock_item.location = dest_location
+            stock_item.inUse = True
+            stock_item.isTransferred = True
+            stock_item.save()
+
+            stock_transfer = StockTransfer.objects.create(
+                indent_file=my_indent,
+                src_dept=src_dept,
+                dest_dept=my_indent.file_info.uploader.department,
+                stockItem=stock_item,
+                src_location=src_location,
+                dest_location=dest_location,
+            )
+            stock_transfers.append(stock_transfer)
+
+        remaining = max(my_indent.items.aggregate(total=Count('id')).get('total', 0) - len(stock_items_list), 0)
+        my_indent.purchased = remaining == 0
+        my_indent.save()
+
+    serializer = StockTransferSerializer(stock_transfers, many=True)
     return Response(serializer.data, status=status.HTTP_201_CREATED)
 
 
@@ -962,98 +1019,104 @@ def stockEntry(request,username):
         return Response(serializer.data, status=status.HTTP_201_CREATED)
     
 @api_view(['POST'])
-# @permission_classes([IsAuthenticated])
+@permission_classes([IsAuthenticated])
 def forwardIndent(request, id):
     try:
-        indent=IndentFile.objects.select_related('file_info').get(file_info=id)
-        file=indent.file_info
-        print("file details",file);
-        upload_file = request.FILES.get('file')
-        receiverName = request.data.get('forwardTo')
-        receiver_id = User.objects.get(username=receiverName)
-        receive_design = request.data.get('receiverDesignation')
-        remarks = request.data.get('remarks')
-        print("remarks",remarks);
-        sender_designation_name = request.data.get('role')
-        # vkjain -> director
-        print(receiver_id) #bhartenduks 
-        # print(receive_design) #Director
-        # print(remarks) #None
-        # print(upload_file) #filename
-        # print(file) #file object
-        print(receiverName) #bhartenduks
-        print("uploader role"+sender_designation_name) #HOD (CSE)
-        print("receive designation" + receive_design) #Director
-  
-        forwarded_file_id = forward_file(
-                    file_id=file.id,
-                    receiver=receiver_id,
-                    receiver_designation=receive_design,
-                    file_extra_JSON={"key": 2},
-                    remarks=remarks,
-                    file_attachment=upload_file
-                )
-        print("noti",request.user);
-        print("noti2",receiver_id);
-        # iwd_notif(request.user, receiver_id, "Request_added")
-        purchase_notif(request.user,receiver_id)
-        # office_module_notif(request.user, receiver_id)
-        if((sender_designation_name in ["HOD (CSE)", "HOD (ECE)", "HOD (ME)", "HOD (SM)", "HOD (Design)", "HOD (Liberal Arts)", "HOD (Natural Science)"]) and (str(receive_design) in ["Director","Registrar"])):
-            indent.head_approval=True
-        elif ((sender_designation_name in ["Director","Registrar"]) and (str(receive_design) in ["ps_admin"]) ):
-            indent.director_approval=True
-        elif ((sender_designation_name in ["Professor","Assistant Professor"]) and (str(receive_design) in ["ps_admin"] )):
-            indent.purchased=True
-        elif ((sender_designation_name in ["Director","Registrar"]) and (str(receive_design) in ["Professor","Accounts Admin","Assistant Professor"]) and indent.purchased==True):
-            print("financial approval");
-            indent.director_approval=True
-            indent.financial_approval=True
-
-        # elif ((sender_designation_name in ["ps_admin"]) and str(receive_design) in ["Director","Registrar"]):
-        #     indent.head_approval=True
-        #     indent.director_approval=True
-        elif ((sender_designation_name == "Accounts Admin") and ((str(receive_design) in dept_admin_design) or str(receive_design) == "ps_admin")):
-            indent.financial_approval=True
-
-        indent.save()
-
-        # office_module_notif(receiverName, receiver_id)
-        # messages.success(request, 'Indent File Forwarded successfully')
-        return Response({"message": "File forwarded successfully.", "forwarded_file_id": forwarded_file_id}, status=status.HTTP_200_OK)
+        indent = IndentFile.objects.select_related('file_info').get(file_info=id)
+        file = indent.file_info
     except IndentFile.DoesNotExist:
         return Response({"error": "Indent not found."}, status=status.HTTP_404_NOT_FOUND)
+
+    sender_designation_name = request.data.get('role')
+    receiver_name = request.data.get('forwardTo')
+    receive_design = request.data.get('receiverDesignation')
+    remarks = request.data.get('remarks')
+    upload_file = request.FILES.get('file')
+
+    if not sender_designation_name or not receiver_name or not receive_design:
+        return Response(
+            {"error": "role, forwardTo and receiverDesignation are required."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    user_roles = _get_user_designation_names(request.user)
+    if sender_designation_name not in user_roles:
+        return Response({"error": "Invalid sender role for current user."}, status=status.HTTP_403_FORBIDDEN)
+
+    try:
+        receiver_id = User.objects.get(username=receiver_name)
+        Designation.objects.get(name=receive_design)
+    except User.DoesNotExist:
+        return Response({"error": "Invalid receiver username."}, status=status.HTTP_404_NOT_FOUND)
+    except Designation.DoesNotExist:
+        return Response({"error": "Invalid receiver designation."}, status=status.HTTP_400_BAD_REQUEST)
+
+    try:
+        with transaction.atomic():
+            forwarded_file_id = forward_file(
+                file_id=file.id,
+                receiver=receiver_id,
+                receiver_designation=receive_design,
+                file_extra_JSON={"key": 2},
+                remarks=remarks,
+                file_attachment=upload_file,
+            )
+
+            purchase_notif(request.user, receiver_id)
+
+            if (
+                sender_designation_name in [
+                    "HOD (CSE)", "HOD (ECE)", "HOD (ME)", "HOD (SM)", "HOD (Design)", "HOD (Liberal Arts)", "HOD (Natural Science)"
+                ]
+                and str(receive_design) in ["Director", "Registrar"]
+            ):
+                indent.head_approval = True
+            elif sender_designation_name in ["Director", "Registrar"] and str(receive_design) in ["ps_admin"]:
+                indent.director_approval = True
+            elif sender_designation_name in ["Professor", "Assistant Professor"] and str(receive_design) in ["ps_admin"]:
+                indent.purchased = True
+            elif (
+                sender_designation_name in ["Director", "Registrar"]
+                and str(receive_design) in ["Professor", "Accounts Admin", "Assistant Professor"]
+                and indent.purchased
+            ):
+                indent.director_approval = True
+                indent.financial_approval = True
+            elif sender_designation_name == "Accounts Admin" and (str(receive_design) in dept_admin_design or str(receive_design) == "ps_admin"):
+                indent.financial_approval = True
+
+            indent.save()
+
+        return Response({"message": "File forwarded successfully.", "forwarded_file_id": forwarded_file_id}, status=status.HTTP_200_OK)
     except Exception as e:
+        logger.exception("forwardIndent failed for file_id=%s user=%s", id, request.user.username)
         return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
 
 @api_view(['POST'])
 @permission_classes([IsAuthenticated])
 def createProposal(request):
     try:
-        if request.method == 'POST':
-            print("Processing indent request...")
-            
-            # Extract data from request
-            uploader = request.user.extrainfo  # Fetch ExtraInfo of the uploader
-            print( uploader)
-            subject = request.data.get('title')
-            print("subject :"+subject)
-            description = request.data.get('description')
-            print("description :"+description)
-            username = request.data.get('forwardTo')
-            print("username :"+username)
-            designation_name = request.data.get('role')  # Fetch role from request.data
-            print("designation_name :"+designation_name)
-            receiver_designation = request.data.get('receiverDesignation')
-            print("receiver_designation :"+receiver_designation)
-            
-            # Fetch Designation and User objects
-            designation = get_object_or_404(Designation, name=designation_name)
-            receiver = get_object_or_404(User, username=username)
-            
-            # Handle file upload
-            upload_file = request.FILES.get('file')
-            
-            # Create File object
+        subject = request.data.get('title')
+        description = request.data.get('description')
+        username = request.data.get('forwardTo')
+        designation_name = request.data.get('role')
+        receiver_designation = request.data.get('receiverDesignation')
+        items = _normalize_items_payload(request.data.get('items', []))
+
+        if not subject or not description or not username or not designation_name or not receiver_designation:
+            return Response({'error': 'title, description, forwardTo, role and receiverDesignation are required.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        if not items:
+            return Response({'error': 'At least one item is required in items[]'}, status=status.HTTP_400_BAD_REQUEST)
+
+        if designation_name not in _get_user_designation_names(request.user):
+            return Response({'error': 'Invalid role for current user.'}, status=status.HTTP_403_FORBIDDEN)
+
+        designation = get_object_or_404(Designation, name=designation_name)
+        receiver = get_object_or_404(User, username=username)
+        upload_file = request.FILES.get('file')
+
+        with transaction.atomic():
             file_id = create_file(
                 uploader=request.user.username,
                 uploader_designation=designation,
@@ -1063,23 +1126,22 @@ def createProposal(request):
                 src_object_id="",
                 file_extra_JSON={"value": 2},
                 attached_file=upload_file,
-                subject=subject
+                subject=subject,
             )
-            
-            # Create IndentFile object
+
             indent_file = IndentFile.objects.create(
                 file_info=get_object_or_404(File, pk=file_id),
-                indent_name=subject,  # Use the subject as the indent name
-                description=description,  # Use the description from the request
+                indent_name=subject,
+                description=description,
                 head_approval=False,
                 director_approval=False,
                 financial_approval=False,
                 purchased=False,
             )
-            
-            # Handle multiple items in the proposal
-            items = request.data.get('items', [])  # Expecting a list of item dictionaries
+
             for item in items:
+                if not item.get('item_name'):
+                    return Response({'error': 'item_name is required for every item.'}, status=status.HTTP_400_BAD_REQUEST)
                 IndentItem.objects.create(
                     indent_file=indent_file,
                     item_name=item.get('item_name', ''),
@@ -1094,40 +1156,31 @@ def createProposal(request):
                     indigenous=item.get('indigenous', False),
                     replaced=item.get('replaced', False),
                     budgetary_head=item.get('budgetary_head', ''),
-                    expected_delivery=item.get('expected_delivery', None),  # Handle DateField
+                    expected_delivery=item.get('expected_delivery', None),
                     sources_of_supply=item.get('sources_of_supply', ''),
                 )
-            
-            purchase_notif(request.user,receiver)
-            
-            # Auto-approve if receiver is 'ps_admin'
+
+            purchase_notif(request.user, receiver)
+
             if receiver_designation == "ps_admin":
                 indent_file.purchased = True
                 indent_file.save()
-            
-            # Serialize the IndentFile object
-            indent_file_serializer = IndentFileSerializer(indent_file)
-            
-            print("Indent Filed Successfully!")
-            return Response({
+
+        indent_file_serializer = IndentFileSerializer(indent_file)
+        return Response(
+            {
                 'indent_file': indent_file_serializer.data,
-                'message': 'Indent Filed Successfully!',
-            }, status=status.HTTP_201_CREATED)
+                'message': 'Indent filed successfully!',
+            },
+            status=status.HTTP_201_CREATED,
+        )
     
     except Exception as e:
-        print(f"Error: {str(e)}")
+        logger.exception("createProposal failed for user=%s", request.user.username)
         return Response({
             'error': str(e)
         }, status=status.HTTP_400_BAD_REQUEST)
     
-def user_suggestions(request):
-    # query = request.GET.get('q', '')  # Get the query parameter
-    users = User.objects.all().values('username')
-    # user = Faculty.objects.all().values('id')
-    # print(users)
-    # print(user)
-    return JsonResponse({'users': list(users)})
-
 def user_suggestions(request):
     # query = request.GET.get('q', '')  # Get the query parameter
     users = User.objects.all().values('username')
@@ -1196,7 +1249,8 @@ def my_indents_view(request, username):
     except Exception as e:
         return Response({'error': str(e)}, status=status.HTTP_400_BAD_REQUEST)
     
-@api_view(['POST']) 
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
 def approve_indent(request):
     print("yaha to aaye")
     if request.method != "POST":
@@ -1216,6 +1270,9 @@ def approve_indent(request):
 
         # Split approval_data into username and role
         username, role = approval_data.split("-", 1)
+
+        if username != request.user.username:
+            return JsonResponse({'error': 'You can only log approvals for your own user.'}, status=403)
 
         # Ensure indent_id and approval data are provided
         if not indent_id:

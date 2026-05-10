@@ -15,6 +15,109 @@ class IndentFile(models.Model):
     financial_approval = models.BooleanField(default=False)
     purchased = models.BooleanField(default=False)
     approved_by = models.TextField(blank=True, default="")
+
+    def get_primary_item(self):
+        return self.items.order_by('id').first()
+
+    def ensure_primary_item(self):
+        item = self.get_primary_item()
+        if item:
+            return item
+
+        return IndentItem.objects.create(
+            indent_file=self,
+            item_name=self.indent_name or 'Item',
+            quantity=1,
+            present_stock=0,
+            estimated_cost=0,
+            purpose=self.description or '-',
+            specification='-',
+            item_type='General',
+            item_subtype='General',
+            nature=False,
+            indigenous=False,
+            replaced=False,
+            budgetary_head='-',
+            expected_delivery=timezone.now().date(),
+            sources_of_supply='-',
+        )
+
+    def set_quantity(self, quantity):
+        item = self.get_primary_item()
+        if item:
+            item.quantity = max(int(quantity), 0)
+            item.save(update_fields=['quantity'])
+
+    @property
+    def item_name(self):
+        item = self.get_primary_item()
+        return item.item_name if item else (self.indent_name or 'Untitled Indent')
+
+    @property
+    def quantity(self):
+        item = self.get_primary_item()
+        return int(item.quantity) if item else 0
+
+    @property
+    def present_stock(self):
+        item = self.get_primary_item()
+        return int(item.present_stock) if item else 0
+
+    @property
+    def estimated_cost(self):
+        item = self.get_primary_item()
+        return int(item.estimated_cost or 0) if item else 0
+
+    @property
+    def purpose(self):
+        item = self.get_primary_item()
+        return item.purpose if item else (self.description or '')
+
+    @property
+    def specification(self):
+        item = self.get_primary_item()
+        return item.specification if item else ''
+
+    @property
+    def item_type(self):
+        item = self.get_primary_item()
+        return item.item_type if item else ''
+
+    @property
+    def item_subtype(self):
+        item = self.get_primary_item()
+        return item.item_subtype if item else ''
+
+    @property
+    def nature(self):
+        item = self.get_primary_item()
+        return bool(item.nature) if item else False
+
+    @property
+    def indigenous(self):
+        item = self.get_primary_item()
+        return bool(item.indigenous) if item else False
+
+    @property
+    def replaced(self):
+        item = self.get_primary_item()
+        return bool(item.replaced) if item else False
+
+    @property
+    def budgetary_head(self):
+        item = self.get_primary_item()
+        return item.budgetary_head if item else ''
+
+    @property
+    def expected_delivery(self):
+        item = self.get_primary_item()
+        return item.expected_delivery if item else None
+
+    @property
+    def sources_of_supply(self):
+        item = self.get_primary_item()
+        return item.sources_of_supply if item else ''
+
     class Meta:
         db_table = 'IndentFile'
 
@@ -37,6 +140,19 @@ class IndentItem(models.Model):
 
     class Meta:
         db_table = 'IndentItem'   
+
+    @property
+    def file_info(self):
+        return self.indent_file.file_info
+
+    @property
+    def purchased(self):
+        return self.indent_file.purchased
+
+    @property
+    def grade(self):
+        return ''
+
 class Constants:
     Locations = (
         ('SR1', 'LHTC'),

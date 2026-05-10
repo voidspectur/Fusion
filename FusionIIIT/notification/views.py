@@ -565,6 +565,16 @@ def otheracademic_notif(sender, recipient, type, otheracademic_id,student,messag
     description = otheracademic_id
 
     notify.send(sender=sender, recipient=recipient, url=url, module=module, verb=verb,description=description)
+
+
+def purchase_notif(sender, recipient):
+    url = 'ps1:ps1'
+    module = 'P&S Management'
+    verb = 'A purchase and store file has been forwarded to you.'
+
+    notify.send(sender=sender, recipient=recipient, url=url, module=module, verb=verb)
+
+
 def iwd_notif(sender,recipient,type):   
     module= 'iwdModuleV2'
     url= 'iwdModuleV2:iwdModuleV2'

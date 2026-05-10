@@ -38,17 +38,63 @@ dept_admin_to_dept = {
 dept_admin_design = ["deptadmin_cse", "deptadmin_ece", "deptadmin_me","deptadmin_sm", "deptadmin_design", "deptadmin_liberalarts","deptadmin_ns" ,"Admin IWD","Compounder"]
 
 
+def _to_bool(value):
+    return str(value).strip().lower() in ["true", "1", "yes", "on"]
+
+
+def _create_indent_record(file_id, subject, description, post_data):
+    indent_file = IndentFile.objects.create(
+        file_info=get_object_or_404(File, pk=file_id),
+        indent_name=subject or 'Untitled Indent',
+        description=description or '',
+        head_approval=False,
+        director_approval=False,
+        financial_approval=False,
+        purchased=False,
+    )
+
+    expected_delivery = post_data.get('expected_delivery')
+    if not expected_delivery:
+        expected_delivery = timezone.now().date()
+
+    indent_file.ensure_primary_item()
+    indent_file.items.all().delete()
+    indent_file.items.create(
+        item_name=post_data.get('item_name') or 'Item',
+        quantity=post_data.get('quantity') or 1,
+        present_stock=post_data.get('present_stock') or 0,
+        estimated_cost=post_data.get('estimated_cost') or 0,
+        purpose=post_data.get('purpose') or '-',
+        specification=post_data.get('specification') or '-',
+        item_type=post_data.get('item_type') or 'General',
+        item_subtype=post_data.get('item_subtype') or 'General',
+        nature=_to_bool(post_data.get('nature')),
+        indigenous=_to_bool(post_data.get('indigenous')),
+        replaced=_to_bool(post_data.get('replaced')),
+        budgetary_head=post_data.get('budgetary_head') or '-',
+        expected_delivery=expected_delivery,
+        sources_of_supply=post_data.get('sources_of_supply') or '-',
+    )
+
+    return indent_file
+
+
 @login_required(login_url = "/accounts/login/")
 def ps1(request):
     notifs = request.user.notifications.all()
 
     des_obj = HoldsDesignation.objects.filter(user=request.user)
+    designations = []
 
     if des_obj:
         designations = [des.designation.name for des in des_obj]
+    elif hasattr(request.user, 'extrainfo') and request.user.extrainfo.user_type:
+        designations = [str(request.user.extrainfo.user_type)]
     
     # request.session['currentDesignationSelected']
-    currentDes = request.session['currentDesignationSelected'] 
+    currentDes = request.session.get('currentDesignationSelected')
+    if not currentDes and designations:
+        currentDes = designations[0]
     
     print('currentDes : ',currentDes);
 
@@ -147,27 +193,7 @@ def create_proposal(request):
                     attached_file=upload_file
                 )
 
-                IndentFile.objects.create(
-                    file_info=get_object_or_404(File, pk=file_id),
-                    item_name= item_name,
-                    quantity=quantity,      
-                    present_stock=present_stock,             
-                    estimated_cost=estimated_cost,
-                    purpose=purpose,
-                    specification=specification,
-                    item_type=item_type,
-                    item_subtype=item_subtype,
-                    nature=nature,
-                    indigenous=indigenous, 
-                    replaced = replaced ,
-                    budgetary_head=budgetary_head,
-                    expected_delivery=expected_delivery,
-                    sources_of_supply=sources_of_supply,
-                    head_approval=head_approval,
-                    director_approval=director_approval,
-                    financial_approval=financial_approval,
-                    purchased =purchased,
-                )
+                _create_indent_record(file_id, subject, description, request.POST)
 
             if 'send' in request.POST:
 
@@ -249,27 +275,12 @@ def create_proposal(request):
                     attached_file=upload_file
                 )
 
-                IndentFile.objects.create(
-                    file_info=get_object_or_404(File, pk=file_id),
-                    item_name= item_name,
-                    quantity=quantity,      
-                    present_stock=present_stock,             
-                    estimated_cost=estimated_cost,
-                    purpose=purpose,
-                    specification=specification,
-                    item_type=item_type,
-                    item_subtype=item_subtype,
-                    nature=nature,
-                    indigenous=indigenous, 
-                    replaced = replaced ,
-                    budgetary_head=budgetary_head,
-                    expected_delivery=expected_delivery,
-                    sources_of_supply=sources_of_supply,
-                    head_approval=head_approval,
-                    director_approval=director_approval,
-                    financial_approval=financial_approval,
-                    purchased =purchased,
-                )
+                indent_file = _create_indent_record(file_id, subject, description, request.POST)
+                indent_file.head_approval = head_approval
+                indent_file.director_approval = director_approval
+                indent_file.financial_approval = financial_approval
+                indent_file.purchased = purchased
+                indent_file.save(update_fields=['head_approval', 'director_approval', 'financial_approval', 'purchased'])
                 # print(request.user.id)
                 # print("her"+receiver_id)
 
@@ -1052,8 +1063,12 @@ def stock_edit(request):
     if request.method =="POST":
             id=request.POST.get('id')
             temp=File.objects.get(id=id) 
-            temp1=IndentFile.objects.get(file_info=temp)   
-            Stock_Entry=StockEntry.objects.get(item_id=temp1)
+            temp1=IndentFile.objects.get(file_info=temp)
+            indent_item = temp1.get_primary_item()
+            if not indent_item:
+                messages.error(request, 'No indent item found for this file.')
+                return HttpResponseRedirect('../stock_entry_view')
+            Stock_Entry=StockEntry.objects.get(item_id=indent_item)
 
             print(Stock_Entry.recieved_date);
             formatted_received_date = Stock_Entry.recieved_date.strftime("%Y-%m-%d")
@@ -1078,8 +1093,12 @@ def stock_update(request):
         if 'save' in request.POST:
             id=request.POST.get('id')
             temp=File.objects.get(id=id) 
-            temp1=IndentFile.objects.get(file_info=temp)   
-            stocks=StockEntry.objects.get(item_id=temp1)
+            temp1=IndentFile.objects.get(file_info=temp)
+            indent_item = temp1.get_primary_item()
+            if not indent_item:
+                messages.error(request, 'No indent item found for this file.')
+                return HttpResponseRedirect('../stock_entry_view')
+            stocks=StockEntry.objects.get(item_id=indent_item)
             
             # Retrieve the ExtraInfo instance based on the provided string value
 
@@ -1224,7 +1243,7 @@ def stock_entry_view(request):
         # if department admin then only show the stocks of that department to them
         print("I am a department admin ");
         deptId = DepartmentInfo.objects.get(name=dept_admin_to_dept[request.session['currentDesignationSelected']])
-        stocks=StockEntry.objects.filter(item_id__file_info__uploader__department=deptId)
+        stocks=StockEntry.objects.filter(item_id__indent_file__file_info__uploader__department=deptId)
     elif request.session['currentDesignationSelected'] == "ps_admin":
         print("I am a PS admin ");
         stocks=StockEntry.objects.all()
@@ -1245,7 +1264,11 @@ def stock_entry_item_view(request):
     file_id = request.POST.get('id')
     temp=File.objects.get(id=file_id)
     temp1=IndentFile.objects.get(file_info=temp)
-    Stock_Entry=StockEntry.objects.get(item_id=temp1)
+    indent_item = temp1.get_primary_item()
+    if not indent_item:
+        messages.error(request, 'No indent item found for this file.')
+        return HttpResponseRedirect('../stock_entry_view')
+    Stock_Entry=StockEntry.objects.get(item_id=indent_item)
 
 
     stocks=StockItem.objects.filter(StockEntryId=Stock_Entry)
@@ -1267,7 +1290,11 @@ def stock_delete(request):
         #temp1=IndentFile.objects.get(id=id)
         temp=File.objects.get(id=id)
         temp1=IndentFile.objects.get(file_info=temp)
-        stocks=StockEntry.objects.get(item_id=temp1)
+        indent_item = temp1.get_primary_item()
+        if not indent_item:
+            messages.error(request, 'No indent item found for this file.')
+            return HttpResponseRedirect('../stock_entry_view')
+        stocks=StockEntry.objects.get(item_id=indent_item)
         stocks.delete()
     return HttpResponseRedirect('../stock_entry_view')
 
@@ -1327,13 +1354,17 @@ def Stock_Entry(request):
             temp1=File.objects.get(id=id)
             temp=IndentFile.objects.get(file_info=temp1)
 
-            item_id=temp
+            item_id=temp.ensure_primary_item()
             dealing_assistant_id=request.user.extrainfo
             vendor=request.POST.get('vendor')
             current_stock=request.POST.get('current_stock')
             recieved_date=request.POST.get('recieved_date')
             bill=request.FILES.get('bill')
             location= request.POST.get('location')
+
+            if StockEntry.objects.filter(item_id=item_id).exists():
+                messages.error(request, 'Stock entry already exists for this indent.')
+                return HttpResponseRedirect('../stock_entry_view')
 
             StockEntry.objects.create(
                 item_id=item_id,
@@ -1346,7 +1377,7 @@ def Stock_Entry(request):
             )
 
             # marking the indent file as done 
-            IndentFile.objects.filter(file_info=temp).update(purchased=True)         
+            IndentFile.objects.filter(file_info=temp1).update(purchased=True)
         
             return HttpResponseRedirect('../stock_entry_view')
 
@@ -1426,7 +1457,11 @@ def report(request):
     id=request.POST.get('id')
     designations = HoldsDesignation.objects.select_related('user','working','designation').filter(user=request.user)
     indent=IndentFile.objects.select_related('file_info').get(file_info=id)
-    sto=StockEntry.objects.select_related('item_id').get(item_id=indent)
+    indent_item = indent.get_primary_item()
+    if not indent_item:
+        messages.error(request, 'No indent item found for this file.')
+        return HttpResponseRedirect('../stock_entry_view')
+    sto=StockEntry.objects.select_related('item_id').get(item_id=indent_item)
     file=indent.file_info
     total_stock = indent.quantity + indent.present_stock
 
@@ -1490,7 +1525,7 @@ def perform_transfer(request):
 
         myIndent = IndentFile.objects.get(file_info=number)
 
-        moreStocksRequired = myIndent.quantity - len(selected_stock_items)  
+        moreStocksRequired = int(myIndent.quantity) - len(selected_stock_items)
         # print('dest_destination : ', myIndent.file_info.uploader.department)
         
         for item in selected_stock_items:
@@ -1522,7 +1557,7 @@ def perform_transfer(request):
         if(moreStocksRequired<=0):
             myIndent.purchased=True
         else :
-            myIndent.quantity=moreStocksRequired;
+            myIndent.set_quantity(moreStocksRequired)
         
         myIndent.save();
         

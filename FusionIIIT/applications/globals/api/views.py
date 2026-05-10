@@ -65,6 +65,9 @@ def logout(request):
 @api_view(['GET'])
 @permission_classes([AllowAny])
 def auth_view(request):
+    if not request.user.is_authenticated:
+        return Response(data={'detail': 'Authentication credentials were not provided.'}, status=status.HTTP_401_UNAUTHORIZED)
+
     user=request.user
     name = request.user.first_name +"_"+ request.user.last_name
     roll_no = request.user.username
